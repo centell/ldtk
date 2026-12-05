@@ -369,6 +369,143 @@ class Editor extends Page {
 					break;
 				}
 		}
+
+		watchProjectFile();
+	}
+
+
+	// --- witchstella: live project file sync (like the Signal MIDI fork) ---
+	// The project file is polled on disk. When another program (Noel) rewrites it:
+	//  - no unsaved changes here -> reload silently, keeping level, layer and camera
+	//  - unsaved changes here     -> ask which side wins
+	// Our own saves are told apart by an md5 of the file as we last wrote or read it.
+	var projectFileWatchPath : Null<String>;
+	var projectFileHash : Null<String>;
+	var projectFileChangedAt = -1.;
+	var projectFileAsking = false;
+	var projectFileSaving = false;
+	// In-memory project as last synced with the disk (load, reload or save). needSaving alone can't
+	// tell real edits apart: every rebuild of the app marks freshly loaded files as "re-save recommended".
+	var projectSyncedJson : Null<String>;
+	var projectSyncedPending = false;
+
+	function projectJsonNow() : String {
+		return haxe.Json.stringify( project.toJson() );
+	}
+
+	function hasEditsSinceSync() {
+		if( !needSaving )
+			return false;
+		if( projectSyncedJson==null )
+			return true;
+		return projectJsonNow()!=projectSyncedJson;
+	}
+
+	inline function nodeFs() : Dynamic return js.node.Require.require("fs");
+
+	function hashProjectFile() : Null<String> {
+		var path = project.filePath.full;
+		if( !NT.fileExists(path) )
+			return null;
+		try return haxe.crypto.Md5.encode( NT.readFileString(path) ) catch(_) return null;
+	}
+
+	function onProjectFileStat(cur:Dynamic, prev:Dynamic) {
+		if( cur.mtimeMs!=prev.mtimeMs || cur.size!=prev.size )
+			projectFileChangedAt = haxe.Timer.stamp();
+	}
+
+	function unwatchProjectFile() {
+		if( projectFileWatchPath!=null ) {
+			nodeFs().unwatchFile(projectFileWatchPath, onProjectFileStat);
+			projectFileWatchPath = null;
+		}
+		projectFileChangedAt = -1;
+	}
+
+	function watchProjectFile() {
+		unwatchProjectFile();
+		if( project.isBackup() || !NT.fileExists(project.filePath.full) )
+			return;
+		projectFileWatchPath = project.filePath.full;
+		projectFileHash = hashProjectFile();
+		projectSyncedJson = null;
+		projectSyncedPending = true;
+		nodeFs().watchFile(projectFileWatchPath, { persistent:false, interval:500 }, onProjectFileStat);
+		App.LOG.fileOp("Live sync watching: "+projectFileWatchPath);
+	}
+
+	function checkProjectFileOnDisk() {
+		if( projectSyncedPending && !ui.modal.Progress.hasAny() ) {
+			projectSyncedPending = false;
+			projectSyncedJson = projectJsonNow();
+		}
+		if( projectFileChangedAt<0 || projectFileAsking || projectFileSaving )
+			return;
+		// wait until the file has stopped changing for a moment
+		if( haxe.Timer.stamp()-projectFileChangedAt < 0.6 )
+			return;
+		if( isLocked() || ui.modal.Progress.hasAny() || curTool!=null && curTool.isRunning() )
+			return;
+
+		projectFileChangedAt = -1;
+		var h = hashProjectFile();
+		if( h==null || h==projectFileHash )
+			return;
+
+		if( projectSyncedPending )
+			return; // still settling after load
+		if( !hasEditsSinceSync() ) {
+			reloadProjectFromDisk();
+			return;
+		}
+
+		projectFileAsking = true;
+		new ui.modal.dialog.Choice(
+			L.untranslated("The project file was changed on disk (by Noel?), but you also have unsaved changes here.\n디스크의 파일이 바뀌었어요. 여기에도 저장 안 한 수정이 있어요."),
+			[
+				{ label:"Load disk version (디스크 판 불러오기)", cb:()->{ projectFileAsking = false; reloadProjectFromDisk(); } },
+				{ label:"Keep mine (내 것 유지 · 저장하면 덮어씀)", className:"gray", cb:()->{ projectFileAsking = false; projectFileHash = h; } },
+			],
+			null,
+			false
+		);
+	}
+
+	function reloadProjectFromDisk() {
+		var path = project.filePath.full;
+		var levelIid = curLevel!=null ? curLevel.iid : null;
+		var layerUid = curLayerDefUid;
+		var wasWorldMode = worldMode;
+		var camX = camera.worldX;
+		var camY = camera.worldY;
+		var camZoom = @:privateAccess camera.rawZoom;
+
+		new ui.ProjectLoader(
+			path,
+			(p)->{
+				selectProject(p);
+				var l = levelIid!=null ? project.getLevelAnywhere(levelIid) : null;
+				if( l!=null )
+					selectLevel(l);
+				var ld = project.defs.getLayerDef(null, layerUid);
+				if( ld!=null && curLevel!=null )
+					selectLayerInstance( curLevel.getLayerInstance(ld), false );
+				if( worldMode!=wasWorldMode )
+					setWorldMode(wasWorldMode);
+				camera.cancelAllAutoMovements();
+				camera.worldX = camX;
+				camera.worldY = camY;
+				camera.setZoom(camZoom);
+				resetTools();
+				N.success("Reloaded from disk", project.filePath.fileName);
+				App.LOG.fileOp("Live sync reloaded: "+path);
+			},
+			(err)->{
+				N.error("Live sync: couldn't reload "+project.filePath.fileName+" ("+err+")");
+				App.LOG.error("Live sync reload failed: "+path+" "+err);
+			}
+		);
 	}
 
 
@@ -1896,7 +2033,15 @@ class Editor extends Page {
 		}
 
 		// Save project
+		projectFileSaving = true;
 		new ui.ProjectSaver(this, project, (success)->{
+			projectFileSaving = false;
+			projectFileHash = hashProjectFile();
+			if( success )
+				projectSyncedJson = projectJsonNow();
+			projectFileChangedAt = -1;
+			if( projectFileWatchPath!=project.filePath.full )
+				watchProjectFile(); // save-as or first save
 			if( !success )
 				N.error("Saving failed!");
 			else {
@@ -2876,6 +3021,7 @@ class Editor extends Page {
 	override function onDispose() {
 		super.onDispose();
 
+		unwatchProjectFile();
 		watcher = null;
 
 		cursor.dispose();
@@ -2953,6 +3099,8 @@ class Editor extends Page {
 	var wasLocked : Bool = null;
 	override function update() {
 		super.update();
+
+		checkProjectFileOnDisk();
 
 		if( camera.isAnimated() )
 			cursor.onMouseMove( getMouse() );
